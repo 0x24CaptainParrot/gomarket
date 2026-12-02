@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/0x24CaptainParrot/gomarket/internal/config"
+	"github.com/0x24CaptainParrot/gomarket/internal/logger"
 	"github.com/0x24CaptainParrot/gomarket/internal/models"
 	"github.com/0x24CaptainParrot/gomarket/internal/pkg/repository"
 	"github.com/0x24CaptainParrot/gomarket/internal/security"
@@ -16,8 +17,16 @@ import (
 
 type Authorization interface {
 	CreateUser(ctx context.Context, user models.User) (int, error)
+	Session
+	RefreshToken
+	UserGetter
 	TokenGenerator
 	TokenValidator
+}
+
+type UserGetter interface {
+	GetUserByID(ctx context.Context, id int) (models.User, error)
+	GetUserByLogin(ctx context.Context, login string) (models.User, error)
 }
 
 type TokenGenerator interface {
@@ -28,6 +37,18 @@ type TokenGenerator interface {
 type TokenValidator interface {
 	ValidateAccessToken(tokenString string) (*CustomClaims, error)
 	ValidateRefreshToken(tokenString string) (*CustomClaims, error)
+}
+
+type Session interface {
+	CreateUserSession(ctx context.Context, userId int, refreshTokenHash, accessTokenHash string) error
+	IsSessionActive(ctx context.Context, refreshTokenHash string) (bool, error)
+	RevokeSession(ctx context.Context, refreshTokenHash string) error
+}
+
+type RefreshToken interface {
+	IsRefreshRevoked(ctx context.Context, tokenHash string) (bool, error)
+	IsRefreshUsed(ctx context.Context, tokenHash string) (bool, error)
+	RevokeRefresh(ctx context.Context, tokenHash string) error
 }
 
 type CustomClaims struct {
@@ -51,7 +72,8 @@ type AuthService struct {
 type Bearer string
 
 func NewAuthService(repo repository.AuthorizationRepository, cfg *config.Config) *AuthService {
-	keyPair, _ := cfg.LoadKeys()
+	keyPair, err := cfg.LoadKeys()
+	logger.Log.Sugar().Fatalf("failed to generate keys for access token: %v", err)
 
 	return &AuthService{
 		repo:         repo,
@@ -72,6 +94,14 @@ func (s *AuthService) CreateUser(ctx context.Context, user models.User) (int, er
 	return s.repo.CreateUser(ctx, user)
 }
 
+func (s *AuthService) GetUserByID(ctx context.Context, id int) (models.User, error) {
+	return s.repo.GetUserByID(ctx, id)
+}
+
+func (s *AuthService) GetUserByLogin(ctx context.Context, login string) (models.User, error) {
+	return s.repo.GetUserByLogin(ctx, login)
+}
+
 func (s *AuthService) AuthenticateUser(ctx context.Context, login, password string) (*models.User, error) {
 	user, err := s.repo.GetUserByLogin(ctx, strings.ToLower(strings.TrimSpace(login)))
 	if err != nil {
@@ -84,19 +114,6 @@ func (s *AuthService) AuthenticateUser(ctx context.Context, login, password stri
 
 	return &user, nil
 }
-
-// func (s *AuthService) AuthenticateUser(ctx context.Context, login, password string) func(context.Context, string, string) (*models.User, error) {
-// 	// ctx = ctx
-// 	// login = login
-// 	// password = password
-// 	return func(ctx ctx, login login, password) (*models.User, error) {
-
-// 	}
-// }
-
-// func (s *TokenService) GenerateTokenPair(authUser func(context.Context, string, string) (*models.User, error)) (*TokenPair, error) {
-
-// }
 
 func (s *AuthService) GenerateTokenPair(ctx context.Context, login, password string) (*TokenPair, error) {
 	user, err := s.AuthenticateUser(ctx, login, password)
@@ -112,6 +129,11 @@ func (s *AuthService) GenerateTokenPair(ctx context.Context, login, password str
 	refreshToken, err := s.GenerateRefreshToken(user.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate refresh token: %w", err)
+	}
+
+	err = s.CreateUserSession(ctx, user.ID, refreshToken, accessToken)
+	if err != nil {
+		return nil, err
 	}
 
 	return &TokenPair{
@@ -130,6 +152,25 @@ func (s *AuthService) RefreshTokenPair(ctx context.Context, refreshToken string)
 	user, err := s.repo.GetUserByID(ctx, claims.UserID)
 	if err != nil {
 		return nil, fmt.Errorf("user not found: %w", err)
+	}
+
+	active, err := s.repo.IsSessionActive(ctx, refreshToken)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, ErrSessionExpired
+	}
+	isUsed, err := s.repo.IsRefreshUsed(ctx, refreshToken)
+	if err != nil {
+		return nil, err
+	}
+	if !isUsed {
+		return nil, ErrRefreshTokenUsed
+	}
+
+	if err = s.repo.RevokeRefresh(ctx, refreshToken); err != nil {
+		return nil, err
 	}
 
 	accessToken, err := s.GenerateAccessToken(user.ID)
@@ -233,6 +274,26 @@ func (s *AuthService) ValidateRefreshToken(tokenString string) (*CustomClaims, e
 	return claims, nil
 }
 
-// func (s *AuthService) GetRefreshSecret() (string, error) {
-// 	return
-// }
+func (s *AuthService) CreateUserSession(ctx context.Context, userId int, refreshHash, accessHash string) error {
+	return s.repo.CreateUserSession(ctx, userId, refreshHash, accessHash)
+}
+
+func (s *AuthService) IsSessionActive(ctx context.Context, refreshHash string) (bool, error) {
+	return s.repo.IsSessionActive(ctx, refreshHash)
+}
+
+func (s *AuthService) RevokeSession(ctx context.Context, refreshHash string) error {
+	return s.repo.RevokeSession(ctx, refreshHash)
+}
+
+func (s *AuthService) IsRefreshRevoked(ctx context.Context, tokenHash string) (bool, error) {
+	return s.repo.IsRefreshRevoked(ctx, tokenHash)
+}
+
+func (s *AuthService) IsRefreshUsed(ctx context.Context, tokenHash string) (bool, error) {
+	return s.repo.IsRefreshRevoked(ctx, tokenHash)
+}
+
+func (s *AuthService) RevokeRefresh(ctx context.Context, tokenHash string) error {
+	return s.repo.RevokeRefresh(ctx, tokenHash)
+}

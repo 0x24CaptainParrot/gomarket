@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/0x24CaptainParrot/gomarket/internal/config"
+	appdb "github.com/0x24CaptainParrot/gomarket/internal/db"
 	"github.com/0x24CaptainParrot/gomarket/internal/logger"
 	"github.com/0x24CaptainParrot/gomarket/internal/pkg/handlers"
 	"github.com/0x24CaptainParrot/gomarket/internal/pkg/repository"
@@ -27,7 +28,12 @@ func main() {
 
 	db, err := repository.GetPostgresDB(cfg.DBUri)
 	if err != nil {
-		log.Fatal(err)
+		logger.Log.Sugar().Fatalf("failed to initialize db: %v", err)
+	}
+	defer db.Close()
+
+	if err := appdb.RunMigrations(db); err != nil {
+		logger.Log.Sugar().Fatalf("failed to apply migratons: %v", err)
 	}
 
 	repository := repository.NewRepository(db)
@@ -40,16 +46,16 @@ func main() {
 	go func() {
 		fmt.Printf("server is runnig on %s", cfg.RunAddr)
 		if err := srv.Run(cfg.RunAddr, handler.InitApiRoutes()); err != nil {
-			log.Fatal(err)
+			logger.Log.Sugar().Fatal("error occured on server")
 		}
 	}()
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	fmt.Println("server is shutting down")
+	logger.Log.Sugar().Info("server is shutting down")
 
 	if err := srv.Shutdown(context.Background()); err != nil {
-		log.Fatalf("error occured on server while shutting down: %v", err.Error())
+		logger.Log.Sugar().Fatalf("error occured on server while shutting down: %v", err.Error())
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/0x24CaptainParrot/gomarket/internal/config"
+	"github.com/0x24CaptainParrot/gomarket/internal/logger"
+	"github.com/0x24CaptainParrot/gomarket/internal/middleware"
 	"github.com/0x24CaptainParrot/gomarket/internal/models"
 	"github.com/0x24CaptainParrot/gomarket/internal/pkg/repository"
 	"github.com/0x24CaptainParrot/gomarket/internal/pkg/services"
@@ -113,6 +115,7 @@ func (a *AuthHandler) LoginUser(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusUnauthorized, ErrInvalidCredentials)
 		return
 	}
+
 	a.SetRefreshTokenCookie(w, tokenPair.RefreshToken)
 
 	writeJSON(w, http.StatusOK, TokenResponse{
@@ -145,21 +148,59 @@ func (a *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Content-Type") != "application/json" {
+		writeErrorResponse(w, http.StatusUnsupportedMediaType, ErrUnsupportedMediaType)
+		return
+	}
 
+	reqCtx := r.Context()
+	userId, ok := reqCtx.Value(middleware.UserIDKey).(int)
+	if !ok {
+		writeErrorResponse(w, http.StatusInternalServerError, ErrUserIDNotFound)
+		logger.Log.Sugar().Info("userId missing in context",
+			"path", r.URL.Path, "method", r.Method)
+		return
+	}
+
+	user, err := a.AuthService.GetUserByID(reqCtx, userId)
+	if err != nil {
+		writeErrorResponse(w, http.StatusNotFound, ErrUserNotFound)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, models.UserResponse{
+		ID:    user.ID,
+		Name:  user.Name,
+		Login: user.Login,
+		Email: user.Email,
+	})
 }
 
 func (a *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	cookie, err := r.Cookie("refresh_token")
+	if err != nil {
+		writeErrorResponse(w, http.StatusUnauthorized, ErrNoRefreshToken)
+		return
+	}
+	err = a.AuthService.RevokeSession(r.Context(), cookie.Value)
+	if err != nil {
+		writeErrorResponse(w, http.StatusInternalServerError, err)
+		return
+	}
+
 	a.SetRefreshTokenCookie(w, "")
+
 	writeJSON(w, http.StatusOK, map[string]string{"message": "logged out successfully"})
 }
 
 func (a *AuthHandler) SetRefreshTokenCookie(w http.ResponseWriter, token string) {
 	cookie := &http.Cookie{
-		Name:     "refres_token",
+		Name:     "refresh_token",
 		Value:    token,
 		Path:     "/api/v1/auth",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
+		Secure:   true,
 	}
 
 	if token == "" {

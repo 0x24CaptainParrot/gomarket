@@ -12,7 +12,7 @@ import (
 type ctxKey string
 
 const (
-	userIDKey ctxKey = "userID"
+	UserIDKey ctxKey = "userID"
 )
 
 func AuthUserMiddleware(authService services.Authorization) func(http.Handler) http.Handler {
@@ -32,7 +32,7 @@ func AuthUserMiddleware(authService services.Authorization) func(http.Handler) h
 			}
 
 			ctx := r.Context()
-			ctx = context.WithValue(ctx, userIDKey, claims.UserID)
+			ctx = context.WithValue(ctx, UserIDKey, claims.UserID)
 			h.ServeHTTP(w, r.WithContext(ctx))
 
 		})

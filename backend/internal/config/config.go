@@ -32,7 +32,7 @@ func ParseConfig() (*Config, error) {
 }
 
 type AuthConfig struct {
-	AccessTTL        time.Duration `env:"ACCESS_TTL" envDefault:"15min"`
+	AccessTTL        time.Duration `env:"ACCESS_TTL" envDefault:"15m"`
 	RefreshTTL       time.Duration `env:"REFRESH_TTL" envDefault:"720h"`
 	PrivateKeyB64    string        `env:"JWT_PRIVATE_KEY,required"`
 	PublicKeyB64     string        `env:"JWT_PUBLIC_KEY,required"`
