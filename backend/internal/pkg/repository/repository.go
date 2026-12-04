@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	"github.com/0x24CaptainParrot/gomarket/internal/models"
 )
@@ -12,7 +13,7 @@ type Repository struct {
 }
 
 type AuthorizationRepository interface {
-	CreateUser(ctx context.Context, user models.User) (int, error)
+	CreateUserWithSession(ctx context.Context, user models.User, expiresAt time.Time, makeRefreshHash func(userID int) ([]byte, error)) error
 	GetUserByLogin(ctx context.Context, login string) (models.User, error)
 	GetUserByID(ctx context.Context, id int) (models.User, error)
 	SessionRepository
@@ -20,14 +21,14 @@ type AuthorizationRepository interface {
 }
 
 type SessionRepository interface {
-	CreateUserSession(ctx context.Context, userId int, refreshHash, accessHash string) error
-	IsSessionActive(ctx context.Context, refreshHash string) (bool, error)
-	RevokeSession(ctx context.Context, refreshHash string) error
+	CreateUserSession(ctx context.Context, userId int, expiresAt time.Time, refreshHash []byte) error
+	GetSessionIdByRefreshHash(ctx context.Context, refreshHash []byte) int
+	RevokeSession(ctx context.Context, refreshHash []byte) error
 }
 
 type RefreshTokenRepository interface {
-	IsRefreshRevoked(ctx context.Context, tokenHash string) (bool, error)
-	IsRefreshUsed(ctx context.Context, tokenHash string) (bool, error)
+	RotateRefreshToken(ctx context.Context, oldHash, newHash []byte) error
+	SaveRefresh(ctx context.Context, sessionId int, refreshHash []byte) error
 	RevokeRefresh(ctx context.Context, tokenHash string) error
 }
 

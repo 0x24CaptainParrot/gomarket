@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/0x24CaptainParrot/gomarket/internal/models"
 	"github.com/jackc/pgerrcode"
@@ -20,21 +22,63 @@ func NewAuthPostgres(db *sql.DB) *AuthPostgres {
 	}
 }
 
-var ErrUserExists = errors.New("user already exists")
+var (
+	ErrUserExists          = errors.New("user already exists, login or email already exists")
+	ErrInvalidRefreshToken = errors.New("invalid refresh token")
+	ErrRefreshTokenReuse   = errors.New("refresh token already used")
+)
 
-var createUser = `INSERT INTO users (login, email, password_hash) VALUES ($1, $2, $3) RETURNING id;`
+var (
+	createUser    = `INSERT INTO users (login, email, password_hash) VALUES ($1, $2, $3) RETURNING id;`
+	createSession = `
+		WITH new_session AS (
+			INSERT INTO sessions (user_id, expires_at) 
+			VALUES (1$, $2) RETURNING id
+		)
+		INSERT INTO refresh_tokens (session_id, refresh_hash) 
+		SELECT id, $3 FROM new_session;
+		`
+)
 
-func (a *AuthPostgres) CreateUser(ctx context.Context, user models.User) (int, error) {
-	var userId int
-	err := a.db.QueryRowContext(ctx, createUser).Scan(&userId)
+func (a *AuthPostgres) CreateUserWithSession(
+	ctx context.Context,
+	user models.User,
+	expiresAt time.Time,
+	makeRefreshHash func(userID int) ([]byte, error),
+) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin registration: %w", err)
+	}
+	defer tx.Rollback()
+
+	var userID int
+	err = tx.QueryRowContext(ctx, createUser, user.Login, user.Email, user.Password).Scan(&userID)
 	if err != nil {
 		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgerrcode.IsIntegrityConstraintViolation(pgErr.Code) {
-			return 0, ErrUserExists
+		if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.UniqueViolation {
+			switch pgErr.ConstraintName {
+			case "users_login_lower_uq", "users_email_lower_uq":
+				return ErrUserExists
+			}
 		}
-		return 0, err
+		return fmt.Errorf("insert user: %w", err)
 	}
-	return userId, nil
+
+	refreshHash, err := makeRefreshHash(userID)
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, createSession, userID, expiresAt, refreshHash); err != nil {
+		return fmt.Errorf("insert first session: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit registration: %w", err)
+	}
+
+	return nil
 }
 
 var getUserById = `SELECT id, name, login, email FROM users WHERE id = $1;`
@@ -48,59 +92,115 @@ func (a *AuthPostgres) GetUserByID(ctx context.Context, id int) (models.User, er
 	return models.User{}, nil
 }
 
-var getUserByLogin = `SELECT password_hash FROM users WHERE login = $1;`
+var getUserByLogin = `SELECT id, password_hash FROM users WHERE lower(login) = lower($1);`
 
 func (a *AuthPostgres) GetUserByLogin(ctx context.Context, login string) (models.User, error) {
 	var user models.User
-	err := a.db.QueryRowContext(ctx, getUserByLogin, login).Scan(&user.Password)
-	if err != nil {
-		return models.User{}, err
-	}
-	return user, nil
+	err := a.db.QueryRowContext(ctx, getUserByLogin, login).Scan(&user.ID, &user.Password)
+	return user, err
+}
+
+func (a *AuthPostgres) CreateUserSession(ctx context.Context, userID int, expiresAt time.Time, refreshHash []byte) error {
+	_, err := a.db.ExecContext(ctx, createSession, userID, expiresAt, refreshHash)
+	return err
 }
 
 var (
-	createUserSession  = `INSERT INTO sessions (user_id, refresh_hash, access_hash, is_active) VALUES ($1, $2, $3, true) RETURNING id;`
-	insertRefreshToken = `INSERT INTO refresh_tokens (token_hash, used, session_id, is_revoked) VALUES ($1, true, $2, false);`
+	query1 = `SELECT s.id FROM refresh_tokens AS rt
+				JOIN sessions AS s ON s.id = rt.session_id
+				WHERE rt.token_hash = $1 
+				FOR UPDATE OF s;`
+	query2 = `SELECT rt.id, s.revoked_at IS NULL AND s.expires_at > clock_timestamp(), 
+					rt.used_at IS NOT NULL 
+			FROM refresh_tokens AS rt 
+			JOIN sessions AS s ON s.id = rt.session_id 
+			WHERE rt.session_id = $1 AND rt.token_hash = $2;`
+	query3             = `UPDATE sessions SET revoked_at = clock_timestamp() WHERE id = $1;`
+	updateRefreshToken = `UPDATE refresh_tokens SET used_at = clock_timestamp WHERE id = $1;`
+	setNewRefreshToken = `INSERT INTO refresh_tokens (session_id, token_hash) VALUES ($1, $2);`
 )
 
-func (a *AuthPostgres) CreateUserSession(ctx context.Context, userId int, refreshHash, accessHash string) error {
-	tx, err := a.db.BeginTx(ctx, nil)
+func (a *AuthPostgres) RotateRefreshToken(ctx context.Context, oldHash, newHash []byte) error {
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelReadCommitted,
+	})
+	if err != nil {
+		return fmt.Errorf("begin refresh rotation: %w", err)
+	}
+	defer tx.Rollback()
+
+	var sessionId int64
+	err = tx.QueryRowContext(ctx, query1, oldHash).Scan(&sessionId)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrInvalidRefreshToken
+	}
+	if err != nil {
+		return fmt.Errorf("lock refresh session: %w", err)
+	}
+
+	var tokenID int64
+	var active, used bool
+	err = tx.QueryRowContext(ctx, query2, sessionId, oldHash).Scan(&tokenID, &active, &used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrInvalidRefreshToken
+	}
+
+	if err != nil {
+		return fmt.Errorf("read refresh state: %w", err)
+	}
+
+	if !active {
+		return ErrInvalidRefreshToken
+	}
+
+	if used {
+		_, err = tx.ExecContext(ctx, query3, sessionId)
+		if err != nil {
+			return fmt.Errorf("revoke session after refresh reuse: %w", err)
+		}
+
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit session revocation: %w", err)
+		}
+		return ErrInvalidRefreshToken
+	}
+
+	_, err = tx.ExecContext(ctx, updateRefreshToken, tokenID)
+	if err != nil {
+		return fmt.Errorf("mark refersh token used: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx, setNewRefreshToken, sessionId, newHash)
+	if err != nil {
+		return fmt.Errorf("insert replacement refresh token: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit refresh rotation: %w", err)
+	}
+
+	return nil
+}
+
+var getSessionId = `SELECT session_id FROM sessions WHERE refresh_hash = $1;`
+
+func (a *AuthPostgres) GetSessionIdByRefreshHash(ctx context.Context, refreshHash []byte) int {
 	var sessionId int
-	err = tx.QueryRowContext(ctx, createUserSession, userId, refreshHash, accessHash).Scan(&sessionId)
+	err := a.db.QueryRowContext(ctx, getSessionId, refreshHash).Scan(&sessionId)
+	if err != nil {
+		return -1
+	}
+	return sessionId
+}
+
+var saveRefresh = `INSERT INTO refresh_tokens (session_id, refresh_hash, used_at) VALUES ($1, $2, $3, now());`
+
+func (a *AuthPostgres) SaveRefresh(ctx context.Context, sessionId int, refreshHash []byte) error {
+	_, err := a.db.ExecContext(ctx, saveRefresh)
 	if err != nil {
 		return err
 	}
-
-	_, err = tx.ExecContext(ctx, insertRefreshToken, refreshHash, sessionId)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-var isRefreshTokenRevoked = `SELECT is_revoked FROM refersh_tokens WHERE token_hash = $1;`
-
-func (a *AuthPostgres) IsRefreshRevoked(ctx context.Context, tokenHash string) (bool, error) {
-	var isRevoked bool
-	row := a.db.QueryRowContext(ctx, isRefreshTokenRevoked, tokenHash)
-	err := row.Scan(&isRevoked)
-	if err != nil {
-		return false, err
-	}
-	return isRevoked, nil
-}
-
-var isSessionActive = `SELECT is_active FROM sessions WHERE refresh_hash = $1;`
-
-func (a *AuthPostgres) IsSessionActive(ctx context.Context, refreshHash string) (bool, error) {
-	var isActive bool
-	row := a.db.QueryRowContext(ctx, isSessionActive, refreshHash)
-	err := row.Scan(&isActive)
-	if err != nil {
-		return false, err
-	}
-	return isActive, nil
+	return nil
 }
 
 var (
@@ -109,7 +209,7 @@ var (
 	revokeSession          = `UPDATE sessions SET is_active = false WHERE refresh_hash = $1;`
 )
 
-func (a *AuthPostgres) RevokeSession(ctx context.Context, refreshHash string) error {
+func (a *AuthPostgres) RevokeSession(ctx context.Context, refreshHash []byte) error {
 	tx, err := a.db.BeginTx(ctx, nil)
 	var id int
 	err = tx.QueryRowContext(ctx, getSessionByRefresh, refreshHash).Scan(&id)
@@ -140,12 +240,4 @@ func (a *AuthPostgres) RevokeRefresh(ctx context.Context, tokenHash string) erro
 		return err
 	}
 	return nil
-}
-
-var isUsed = `SELECT used FROM refresh_tokens WHERE token_hash = $1;`
-
-func (a *AuthPostgres) IsRefreshUsed(ctx context.Context, tokenHash string) (bool, error) {
-	var used bool
-	err := a.db.QueryRowContext(ctx, isUsed, tokenHash).Scan(&used)
-	return used, err
 }

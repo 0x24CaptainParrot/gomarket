@@ -19,7 +19,6 @@ type TokenResponse struct {
 
 var (
 	ErrUnsupportedMediaType = errors.New("unsupported media type")
-	ErrLoginOccupied        = errors.New("user with the given login exists")
 	ErrInvalidCredentials   = errors.New("invalid credential")
 	ErrNoRefreshToken       = errors.New("refresh token was not given")
 	ErrUserIDNotFound       = errors.New("user id not found")

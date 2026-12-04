@@ -18,7 +18,7 @@ type UserResponse struct {
 	ID    int    `json:"id"`
 	Name  string `json:"name"`
 	Login string `json:"login"`
-	Email string `json:"enail"`
+	Email string `json:"email"`
 }
 
 type RegisterUserDTO struct {

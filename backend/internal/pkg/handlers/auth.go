@@ -69,11 +69,12 @@ func (a *AuthHandler) RegisterUser(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	_, err := a.AuthService.CreateUser(ctx, user)
+	if errors.Is(err, repository.ErrUserExists) {
+		writeErrorResponse(w, http.StatusConflict, repository.ErrUserExists)
+		return
+	}
 	if err != nil {
-		if errors.Is(err, repository.ErrUserExists) {
-			writeErrorResponse(w, http.StatusConflict, ErrLoginOccupied)
-			return
-		}
+		logger.Log.Sugar().Errorw("registration failed", "error", err)
 		writeErrorResponse(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -182,6 +183,7 @@ func (a *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusUnauthorized, ErrNoRefreshToken)
 		return
 	}
+
 	err = a.AuthService.RevokeSession(r.Context(), cookie.Value)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, err)

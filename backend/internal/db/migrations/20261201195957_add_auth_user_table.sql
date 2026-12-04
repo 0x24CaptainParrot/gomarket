@@ -8,7 +8,7 @@ CREATE TABLE users (
     email VARCHAR(254) NOT NULL,
     password_hash TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOW NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE UNIQUE INDEX users_login_lower_uq ON users (lower(login));
@@ -20,7 +20,7 @@ CREATE TABLE sessions (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ NOT NULL,
     revoked_at TIMESTAMPTZ,
-    CONSTRAINT sessions_expiry_check CHECK (expires_at > created_at),
+    CONSTRAINT sessions_expiry_check CHECK (expires_at > created_at)
 );
 
 CREATE INDEX sessions_user_id_idx ON sessions (user_id);
@@ -31,7 +31,7 @@ CREATE TABLE refresh_tokens (
     token_hash BYTEA NOT NULL UNIQUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     used_at TIMESTAMPTZ,
-    CONSTRAINT refresh_tokens_hash_length_check CHECK (octet_length(token_hash) = 32);
+    CONSTRAINT refresh_tokens_hash_length_check CHECK (octet_length(token_hash) = 32)
 );
 
 CREATE INDEX refresh_tokens_session_id_idx ON refresh_tokens (session_id);
@@ -41,5 +41,7 @@ ON refresh_tokens (session_id) WHERE used_at IS NULL;
 
 -- +goose Down
 -- +goose StatementBegin
-SELECT 'down SQL query';
+DROP TABLE refresh_tokens;
+DROP TABLE sessions;
+DROP TABLE users;
 -- +goose StatementEnd

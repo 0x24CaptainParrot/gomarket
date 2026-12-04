@@ -2,6 +2,8 @@ package services
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"strings"
@@ -16,7 +18,7 @@ import (
 )
 
 type Authorization interface {
-	CreateUser(ctx context.Context, user models.User) (int, error)
+	CreateUser(ctx context.Context, user models.User) (*TokenPair, error)
 	Session
 	RefreshToken
 	UserGetter
@@ -40,14 +42,10 @@ type TokenValidator interface {
 }
 
 type Session interface {
-	CreateUserSession(ctx context.Context, userId int, refreshTokenHash, accessTokenHash string) error
-	IsSessionActive(ctx context.Context, refreshTokenHash string) (bool, error)
-	RevokeSession(ctx context.Context, refreshTokenHash string) error
+	RevokeSession(ctx context.Context, refreshHash string) error
 }
 
 type RefreshToken interface {
-	IsRefreshRevoked(ctx context.Context, tokenHash string) (bool, error)
-	IsRefreshUsed(ctx context.Context, tokenHash string) (bool, error)
 	RevokeRefresh(ctx context.Context, tokenHash string) error
 }
 
@@ -63,35 +61,51 @@ type TokenPair struct {
 }
 
 type AuthService struct {
-	repo         repository.AuthorizationRepository
-	tokenService *TokenService
-	cfg          *config.Config
-	keyPair      *config.KeyPair
+	repo    repository.AuthorizationRepository
+	cfg     *config.Config
+	keyPair *config.KeyPair
 }
 
 type Bearer string
 
 func NewAuthService(repo repository.AuthorizationRepository, cfg *config.Config) *AuthService {
 	keyPair, err := cfg.LoadKeys()
-	logger.Log.Sugar().Fatalf("failed to generate keys for access token: %v", err)
+	if err != nil {
+		logger.Log.Sugar().Fatalf("failed to generate keys for access token: %v", err)
+	}
 
 	return &AuthService{
-		repo:         repo,
-		tokenService: NewTokenService(),
-		cfg:          cfg,
-		keyPair:      keyPair,
+		repo:    repo,
+		cfg:     cfg,
+		keyPair: keyPair,
 	}
 }
 
-func (s *AuthService) CreateUser(ctx context.Context, user models.User) (int, error) {
+func (s *AuthService) CreateUser(ctx context.Context, user models.User) (*TokenPair, error) {
 	user.Login = strings.ToLower(strings.TrimSpace(user.Login))
+
 	hashedPassword, err := security.HashPassword(user.Password, security.DefaultArgon2)
 	if err != nil {
-		return 0, fmt.Errorf("failed to hash password: %w", err)
+		return nil, fmt.Errorf("failed to hash password: %w", err)
+	}
+	user.Password = hashedPassword
+
+	expiresAt := time.Now().Add(s.cfg.AuthCfg.RefreshTTL)
+	var tokenPair *TokenPair
+	err = s.repo.CreateUserWithSession(ctx, user, expiresAt, func(userID int) ([]byte, error) {
+		issued, err := s.IssueTokenPair(user.ID)
+		if err != nil {
+			return nil, err
+		}
+
+		tokenPair = issued
+		return hashJWTToken(issued.RefreshToken), nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	user.Password = hashedPassword
-	return s.repo.CreateUser(ctx, user)
+	return tokenPair, nil
 }
 
 func (s *AuthService) GetUserByID(ctx context.Context, id int) (models.User, error) {
@@ -121,26 +135,18 @@ func (s *AuthService) GenerateTokenPair(ctx context.Context, login, password str
 		return nil, err
 	}
 
-	accessToken, err := s.GenerateAccessToken(user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("faile to generate access token: %w", err)
-	}
-
-	refreshToken, err := s.GenerateRefreshToken(user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate refresh token: %w", err)
-	}
-
-	err = s.CreateUserSession(ctx, user.ID, refreshToken, accessToken)
+	expiresAt := time.Now().Add(s.cfg.AuthCfg.RefreshTTL)
+	tokenPair, err := s.IssueTokenPair(user.ID)
 	if err != nil {
 		return nil, err
 	}
 
-	return &TokenPair{
-		RefreshToken: refreshToken,
-		AccessToken:  accessToken,
-		TokenType:    "Bearer",
-	}, nil
+	err = s.repo.CreateUserSession(ctx, user.ID, expiresAt, hashJWTToken(tokenPair.RefreshToken))
+	if err != nil {
+		return nil, fmt.Errorf("create login session: %w", err)
+	}
+
+	return tokenPair, nil
 }
 
 func (s *AuthService) RefreshTokenPair(ctx context.Context, refreshToken string) (*TokenPair, error) {
@@ -154,48 +160,42 @@ func (s *AuthService) RefreshTokenPair(ctx context.Context, refreshToken string)
 		return nil, fmt.Errorf("user not found: %w", err)
 	}
 
-	active, err := s.repo.IsSessionActive(ctx, refreshToken)
-	if err != nil {
-		return nil, err
-	}
-	if !active {
-		return nil, ErrSessionExpired
-	}
-	isUsed, err := s.repo.IsRefreshUsed(ctx, refreshToken)
-	if err != nil {
-		return nil, err
-	}
-	if !isUsed {
-		return nil, ErrRefreshTokenUsed
-	}
-
 	if err = s.repo.RevokeRefresh(ctx, refreshToken); err != nil {
 		return nil, err
 	}
 
-	accessToken, err := s.GenerateAccessToken(user.ID)
+	tokenPair, err := s.IssueTokenPair(user.ID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate access token: %w", err)
+		return nil, err
 	}
 
-	newRefreshToken, err := s.GenerateRefreshToken(user.ID)
+	err = s.repo.RotateRefreshToken(
+		ctx,
+		hashJWTToken(refreshToken),
+		hashJWTToken(tokenPair.RefreshToken))
+	if err != nil {
+		return nil, err
+	}
+
+	return tokenPair, nil
+}
+
+func (s *AuthService) IssueTokenPair(userID int) (*TokenPair, error) {
+	accessToken, err := s.GenerateAccessToken(userID)
+	if err != nil {
+		return nil, fmt.Errorf("faile to generate access token: %w", err)
+	}
+
+	refreshToken, err := s.GenerateRefreshToken(userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate refresh token: %w", err)
 	}
 
 	return &TokenPair{
+		RefreshToken: refreshToken,
 		AccessToken:  accessToken,
-		RefreshToken: newRefreshToken,
 		TokenType:    "Bearer",
 	}, nil
-}
-
-type TokenService struct {
-	TokenValidator
-}
-
-func NewTokenService() *TokenService {
-	return &TokenService{}
 }
 
 func (s *AuthService) GenerateAccessToken(userId int) (string, error) {
@@ -216,6 +216,7 @@ func (s *AuthService) GenerateRefreshToken(userId int) (string, error) {
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, CustomClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        rand.Text(),
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(s.cfg.AuthCfg.RefreshTTL)),
 		},
 		UserID: userId,
@@ -274,26 +275,15 @@ func (s *AuthService) ValidateRefreshToken(tokenString string) (*CustomClaims, e
 	return claims, nil
 }
 
-func (s *AuthService) CreateUserSession(ctx context.Context, userId int, refreshHash, accessHash string) error {
-	return s.repo.CreateUserSession(ctx, userId, refreshHash, accessHash)
-}
-
-func (s *AuthService) IsSessionActive(ctx context.Context, refreshHash string) (bool, error) {
-	return s.repo.IsSessionActive(ctx, refreshHash)
-}
-
 func (s *AuthService) RevokeSession(ctx context.Context, refreshHash string) error {
-	return s.repo.RevokeSession(ctx, refreshHash)
-}
-
-func (s *AuthService) IsRefreshRevoked(ctx context.Context, tokenHash string) (bool, error) {
-	return s.repo.IsRefreshRevoked(ctx, tokenHash)
-}
-
-func (s *AuthService) IsRefreshUsed(ctx context.Context, tokenHash string) (bool, error) {
-	return s.repo.IsRefreshRevoked(ctx, tokenHash)
+	return s.repo.RevokeSession(ctx, hashJWTToken(refreshHash))
 }
 
 func (s *AuthService) RevokeRefresh(ctx context.Context, tokenHash string) error {
 	return s.repo.RevokeRefresh(ctx, tokenHash)
+}
+
+func hashJWTToken(rawToken string) []byte {
+	sum := sha256.Sum256([]byte(rawToken))
+	return sum[:]
 }
